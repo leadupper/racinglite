@@ -5504,27 +5504,30 @@
     tc.pos[0] += tc.vel[0] * dt;
     tc.pos[2] += tc.vel[2] * dt;
 
-    const segDx = nextNode.pos[0] - node.pos[0], segDz = nextNode.pos[2] - node.pos[2];
-    const tSeg = Math.max(0, Math.min(1, ((tc.pos[0]-node.pos[0])*segDx + (tc.pos[2]-node.pos[2])*segDz) / (segDx*segDx + segDz*segDz || 1)));
-    const curLat = (tc.pos[0] - node.pos[0]) * node.right[0] + (tc.pos[2] - node.pos[2]) * node.right[2];
-    const bankAngle = (node.bank || 0) * (1 - tSeg) + (nextNode.bank || 0) * tSeg;
-    const bankLift = Math.sin(bankAngle) * Math.max(-halfW, Math.min(halfW, curLat));
-    const yCenter = node.pos[1] + (nextNode.pos[1] - node.pos[1]) * tSeg + bankLift;
+    tc.trackIdx = closestTrackNode(tc.pos, tc.trackIdx);
+    const curNode = nodes[tc.trackIdx];
+    const curNxt = nodes[(tc.trackIdx + 1) % n];
+    const segDx = curNxt.pos[0] - curNode.pos[0], segDz = curNxt.pos[2] - curNode.pos[2];
+    const tSeg = Math.max(0, Math.min(1, ((tc.pos[0]-curNode.pos[0])*segDx + (tc.pos[2]-curNode.pos[2])*segDz) / (segDx*segDx + segDz*segDz || 1)));
+    const curLat = (tc.pos[0] - curNode.pos[0]) * curNode.right[0] + (tc.pos[2] - curNode.pos[2]) * curNode.right[2];
+    const bankAngle = (curNode.bank || 0) * (1 - tSeg) + (curNxt.bank || 0) * tSeg;
 
-    // Smoothly interpolate road surface at front and rear axle positions (prevents discrete node bouncing on slopes!)
+    // Continuous 2-segment road height interpolation at center, front, and rear axles
     const axSpan = tc.vType === 'bus' ? 2.75 : (tc.vType === 'truck' ? 2.25 : 1.32);
+    const yCenter = sampleRoadHeight(tc.pos[0], tc.pos[2], tc.trackIdx, halfW, true);
     const yFront = sampleRoadHeight(tc.pos[0] + fx * axSpan, tc.pos[2] + fz * axSpan, tc.trackIdx, halfW);
     const yRear  = sampleRoadHeight(tc.pos[0] - fx * axSpan, tc.pos[2] - fz * axSpan, tc.trackIdx, halfW);
     tc.pos[1] = Math.max(yCenter, (yFront + yRear) * 0.5) + 0.04;
     const targetPitch = -Math.atan2(yFront - yRear, axSpan * 2.0);
     tc.pitch += (targetPitch - tc.pitch) * Math.min(1, dt * 14);
     const nrX = Math.cos(tc.yaw), nrZ = -Math.sin(tc.yaw);
-    tc.roll = (nrX * node.right[0] + nrZ * node.right[2]) * bankAngle;
+    const targetRoll = (nrX * curNode.right[0] + nrZ * curNode.right[2]) * bankAngle;
+    tc.roll += (targetRoll - tc.roll) * Math.min(1, dt * 14);
     tc.wheelSpin += tc.speed * dt * 2.4;
     if (Math.abs(curLat) > halfW - 0.8) {
       const sign = Math.sign(curLat);
-      tc.pos[0] -= node.right[0] * sign * (Math.abs(curLat) - (halfW - 0.8));
-      tc.pos[2] -= node.right[2] * sign * (Math.abs(curLat) - (halfW - 0.8));
+      tc.pos[0] -= curNode.right[0] * sign * (Math.abs(curLat) - (halfW - 0.8));
+      tc.pos[2] -= curNode.right[2] * sign * (Math.abs(curLat) - (halfW - 0.8));
     }
   }
 
@@ -5611,18 +5614,27 @@
     pc.pos[0] += pc.vel[0] * dt;
     pc.pos[2] += pc.vel[2] * dt;
 
-    const segDx = nextNode.pos[0] - node.pos[0], segDz = nextNode.pos[2] - node.pos[2];
-    const tSeg = Math.max(0, Math.min(1, ((pc.pos[0]-node.pos[0])*segDx + (pc.pos[2]-node.pos[2])*segDz) / (segDx*segDx + segDz*segDz || 1)));
-    const curLat = (pc.pos[0] - node.pos[0]) * node.right[0] + (pc.pos[2] - node.pos[2]) * node.right[2];
-    const bankAngle = (node.bank || 0) * (1 - tSeg) + (nextNode.bank || 0) * tSeg;
-    pc.pos[1] = node.pos[1] + (nextNode.pos[1] - node.pos[1]) * tSeg + Math.sin(bankAngle) * Math.max(-halfW, Math.min(halfW, curLat)) + 0.03;
-    pc.pitch = -Math.atan2(nextNode.pos[1] - node.pos[1], Math.hypot(segDx, segDz) || 1);
-    pc.roll = -pc.steerAngle * Math.min(1, pc.speed / 45) * 0.06 + bankAngle;
+    pc.trackIdx = closestTrackNode(pc.pos, pc.trackIdx);
+    const curNode = nodes[pc.trackIdx];
+    const curNxt = nodes[(pc.trackIdx + 1) % n];
+    const segDx = curNxt.pos[0] - curNode.pos[0], segDz = curNxt.pos[2] - curNode.pos[2];
+    const tSeg = Math.max(0, Math.min(1, ((pc.pos[0]-curNode.pos[0])*segDx + (pc.pos[2]-curNode.pos[2])*segDz) / (segDx*segDx + segDz*segDz || 1)));
+    const curLat = (pc.pos[0] - curNode.pos[0]) * curNode.right[0] + (pc.pos[2] - curNode.pos[2]) * curNode.right[2];
+    const bankAngle = (curNode.bank || 0) * (1 - tSeg) + (curNxt.bank || 0) * tSeg;
+
+    const yCenter = sampleRoadHeight(pc.pos[0], pc.pos[2], pc.trackIdx, halfW, true);
+    const yFront  = sampleRoadHeight(pc.pos[0] + fx * 1.35, pc.pos[2] + fz * 1.35, pc.trackIdx, halfW);
+    const yRear   = sampleRoadHeight(pc.pos[0] - fx * 1.35, pc.pos[2] - fz * 1.35, pc.trackIdx, halfW);
+    pc.pos[1] = Math.max(yCenter, (yFront + yRear) * 0.5) + 0.03;
+    const targetPitch = -Math.atan2(yFront - yRear, 2.70);
+    pc.pitch += (targetPitch - pc.pitch) * Math.min(1, dt * 14);
+    const targetRoll = -pc.steerAngle * Math.min(1, pc.speed / 45) * 0.06 + bankAngle;
+    pc.roll += (targetRoll - pc.roll) * Math.min(1, dt * 14);
     pc.wheelSpin += pc.speed * dt * 2.6;
     if (Math.abs(curLat) > halfW - 0.6) {
       const sign = Math.sign(curLat);
-      pc.pos[0] -= node.right[0] * sign * (Math.abs(curLat) - (halfW - 0.6));
-      pc.pos[2] -= node.right[2] * sign * (Math.abs(curLat) - (halfW - 0.6));
+      pc.pos[0] -= curNode.right[0] * sign * (Math.abs(curLat) - (halfW - 0.6));
+      pc.pos[2] -= curNode.right[2] * sign * (Math.abs(curLat) - (halfW - 0.6));
     }
   }
 
