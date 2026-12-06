@@ -1137,6 +1137,13 @@
       packages.push('都市森林');
     }
 
+    // Hydroelectric Dam Highway landmark: 10% chance across generated tracks
+    let damRange = null;
+    if (!overlapsSpiral(0.36, 0.47) && rng() < 0.10) {
+      damRange = [0.36, 0.47];
+      packages.push('水壩公路');
+    }
+
     const biomeSpecs = {
       expressway: { title: '午夜立交高架', skyTop:[0.02,0.03,0.08], skyBot:[0.12,0.09,0.24], fog:[0.05,0.05,0.12], fogD:0.0016, sunDir:[0.25,0.78,0.4], sunCol:[0.90,0.94,1.0], gCol:[0.07,0.08,0.13], kA:[0.88,0.68,0.10], kB:[0.16,0.18,0.22], grip:1.02 },
       city:       { title: '海港摩登夜都', skyTop:[0.03,0.05,0.12], skyBot:[0.14,0.18,0.34], fog:[0.06,0.08,0.16], fogD:0.0017, sunDir:[0.3,0.75,-0.5], sunCol:[0.92,0.95,1.0], gCol:[0.10,0.12,0.18], kA:[0.86,0.14,0.18], kB:[0.92,0.93,0.95], grip:1.0 },
@@ -1207,6 +1214,7 @@
       kerbB: bs.kB,
       tunnels,
       mallThrough,
+      damRange,
       points
     };
   }
@@ -1741,6 +1749,35 @@
       if (nodes[i].pos[1] < minValleyY) {
         minValleyY = nodes[i].pos[1];
         valleyCenter = i;
+      }
+    }
+
+    if (trackDef.damRange) {
+      const d0 = Math.max(4, Math.floor(trackDef.damRange[0] * total));
+      const d1 = Math.min(total - 5, Math.floor(trackDef.damRange[1] * total));
+      let sumY = 0;
+      for (let i = d0; i <= d1; i++) sumY += nodes[i].pos[1];
+      const avgY = sumY / Math.max(1, d1 - d0 + 1);
+      const damY = Math.max(14.5, Math.min(34.0, avgY));
+      const ramp = 14;
+      const r0 = Math.max(2, d0 - ramp);
+      const r1 = Math.min(total - 3, d1 + ramp);
+      const yStart = nodes[r0].pos[1];
+      const yEnd = nodes[r1].pos[1];
+      for (let i = r0; i < d0; i++) {
+        const t = (i - r0) / Math.max(1, d0 - r0);
+        const s = t * t * (3 - 2 * t);
+        nodes[i].pos[1] = yStart + (damY - yStart) * s;
+      }
+      for (let i = d0; i <= d1; i++) {
+        nodes[i].pos[1] = damY;
+        nodes[i].bank = 0;
+        nodes[i].hazard = null;
+      }
+      for (let i = d1 + 1; i <= r1; i++) {
+        const t = (i - d1) / Math.max(1, r1 - d1);
+        const s = t * t * (3 - 2 * t);
+        nodes[i].pos[1] = damY + (yEnd - damY) * s;
       }
     }
 
@@ -3638,6 +3675,35 @@
       }
     }
 
+    // Precompute Dam Highway parameters (if present)
+    const damRange = track.def.damRange;
+    let damD0 = -1, damD1 = -1, damMid = -1, damUpSign = 1, damY = 16.0;
+    let damMidPos = null, damWaterY = 12.0, damTailY = -2.0;
+    let damFwdX = 0, damFwdZ = 1, damUpX = 1, damUpZ = 0, damHalfLen = 60;
+    if (damRange) {
+      damD0 = Math.max(4, Math.floor(damRange[0] * n));
+      damD1 = Math.min(n - 5, Math.floor(damRange[1] * n));
+      damMid = Math.floor((damD0 + damD1) * 0.5);
+      damMidPos = nodes[damMid].pos;
+      damY = damMidPos[1];
+      damWaterY = damY - 3.6;
+      damTailY = Math.min(groundY + 0.4, damY - 17.5);
+      const testPlus = isClearOfOtherTrack(damMidPos[0] + nodes[damMid].right[0] * 55, damMidPos[2] + nodes[damMid].right[2] * 55, w + 12, damMid, 14);
+      const testMinus = isClearOfOtherTrack(damMidPos[0] - nodes[damMid].right[0] * 55, damMidPos[2] - nodes[damMid].right[2] * 55, w + 12, damMid, 14);
+      if (!testPlus && testMinus) damUpSign = -1;
+      else {
+        const dotOut = nodes[damMid].right[0] * damMidPos[0] + nodes[damMid].right[2] * damMidPos[2];
+        damUpSign = dotOut >= 0 ? 1 : -1;
+      }
+      const dxSpan = nodes[damD1].pos[0] - nodes[damD0].pos[0];
+      const dzSpan = nodes[damD1].pos[2] - nodes[damD0].pos[2];
+      const spanLen = Math.hypot(dxSpan, dzSpan) || 1;
+      damFwdX = dxSpan / spanLen; damFwdZ = dzSpan / spanLen;
+      damUpX = nodes[damMid].right[0] * damUpSign;
+      damUpZ = nodes[damMid].right[2] * damUpSign;
+      damHalfLen = spanLen * 0.5;
+    }
+
     // Compute track bounding radius so distant mountains/skyline NEVER intersect any track loop
     let trackMaxR = 320;
     for (let k = 0; k < n; k++) {
@@ -3730,7 +3796,29 @@
     }
 
     function sampleTerrainY(x, z) {
-      const rawY = sampleRawTerrainY(x, z);
+      let rawY = sampleRawTerrainY(x, z);
+      if (damMidPos) {
+        const relX = x - damMidPos[0], relZ = z - damMidPos[2];
+        const along = Math.abs(relX * damFwdX + relZ * damFwdZ);
+        const across = relX * damUpX + relZ * damUpZ;
+        const absAcross = Math.abs(across);
+        // Sculpt a natural mountain canyon: deep valley in the middle, rising mountain abutments at both ends!
+        if (along < damHalfLen * 1.35 && absAcross < 175) {
+          const aNorm = Math.min(1, along / (damHalfLen * 0.78));
+          const cNorm = Math.min(1, absAcross / 165);
+          if (along < damHalfLen * 0.78) {
+            // Gorge basin: deep reservoir upstream, deep river canyon downstream
+            const valleyFactor = Math.cos(aNorm * Math.PI * 0.5) * Math.cos(cNorm * Math.PI * 0.5);
+            const targetBasin = across > 0 ? (damWaterY - 6.5) : (damTailY - 2.0);
+            rawY = rawY * (1 - valleyFactor) + targetBasin * valleyFactor;
+          } else {
+            // Natural mountain abutment flanks anchoring both ends of the dam & enclosing the reservoir lake
+            const flankT = Math.sin(((along - damHalfLen * 0.78) / (damHalfLen * 0.57)) * Math.PI);
+            const abutmentH = damY + 11.0 * flankT * Math.cos(cNorm * Math.PI * 0.5);
+            rawY = Math.max(rawY, abutmentH);
+          }
+        }
+      }
       const rFromCenter = Math.hypot(x, z);
       if (rFromCenter > trackMaxR + 95) return rawY;
       const [dTrack, trackY] = nearestTrackInfo(x, z);
@@ -3818,6 +3906,31 @@
         const i11 = i01 + 1;
         ground.idx.push(i00, i10, i11, i00, i11, i01);
       }
+    }
+
+    // Exact barycentric height on the rendered terrain triangles so trees/turbines/piers NEVER float
+    function sampleRenderedGroundY(x, z) {
+      const gx = (x + gHalf) / gStep;
+      const gz = (z + gHalf) / gStep;
+      if (gx < 0 || gx >= gSegs || gz < 0 || gz >= gSegs) return sampleTerrainY(x, z);
+      const ix = Math.min(gSegs - 1, Math.max(0, Math.floor(gx)));
+      const iz = Math.min(gSegs - 1, Math.max(0, Math.floor(gz)));
+      const fx = gx - ix, fz = gz - iz;
+      const y00 = gridPts[iz][ix][1];
+      const y10 = gridPts[iz][ix + 1][1];
+      const y01 = gridPts[iz + 1][ix][1];
+      const y11 = gridPts[iz + 1][ix + 1][1];
+      if (fx >= fz) return y00 + (y10 - y00) * fx + (y11 - y10) * fz;
+      return y00 + (y01 - y00) * fz + (y11 - y01) * fx;
+    }
+    const placedScenery = [];
+    function isSceneryClear(sx, sz, minDist) {
+      const md2 = minDist * minDist;
+      for (let k = 0; k < placedScenery.length; k++) {
+        const dx = sx - placedScenery[k][0], dz = sz - placedScenery[k][1];
+        if (dx * dx + dz * dz < md2) return false;
+      }
+      return true;
     }
 
     // 3D Multi-Tier Mountain Ridge & Distant City Skyline (seeded by track.def.seed, strictly outside trackMaxR)
@@ -4083,8 +4196,132 @@
         }
       }
 
+      // Hydroelectric Dam Structure + Tapered Abutment Wing-Walls + Curved Spillway + Natural Enclosed Reservoir
+      const inDam = damRange && i >= damD0 && i <= damD1;
+      if (inDam) {
+        const bw = w + 2.65;
+        const upX = a.right[0] * damUpSign, upZ = a.right[2] * damUpSign;
+        const upBX = b.right[0] * damUpSign, upBZ = b.right[2] * damUpSign;
+        const dnX = -upX, dnZ = -upZ, dnBX = -upBX, dnBZ = -upBZ;
+        const crestTop = a.pos[1] - 0.12, crestTopB = b.pos[1] - 0.12;
+        const concCol = [0.54, 0.57, 0.62];
+        const concDark = [0.36, 0.39, 0.45];
+        const concLight = [0.70, 0.72, 0.77];
+
+        // Raised concrete walkways, architectural coping & twin-arm dam crest streetlamps
+        for (const sSide of [-1, 1]) {
+          const wkInA = [a.pos[0] + a.right[0]*sSide*(w + 2.35), a.pos[1] + 0.18, a.pos[2] + a.right[2]*sSide*(w + 2.35)];
+          const wkOutA = [a.pos[0] + a.right[0]*sSide*(w + 3.65), a.pos[1] + 0.18, a.pos[2] + a.right[2]*sSide*(w + 3.65)];
+          const wkInB = [b.pos[0] + b.right[0]*sSide*(w + 2.35), b.pos[1] + 0.18, b.pos[2] + b.right[2]*sSide*(w + 2.35)];
+          const wkOutB = [b.pos[0] + b.right[0]*sSide*(w + 3.65), b.pos[1] + 0.18, b.pos[2] + b.right[2]*sSide*(w + 3.65)];
+          props.addQuad(wkInA, wkOutA, wkOutB, wkInB, [0, 1, 0], concLight);
+          props.addBeam([wkOutA[0], wkOutA[1] + 0.52, wkOutA[2]], [wkOutB[0], wkOutB[1] + 0.52, wkOutB[2]], 0.42, 1.15, concCol);
+          props.addBeam([wkOutA[0], wkOutA[1] + 1.12, wkOutA[2]], [wkOutB[0], wkOutB[1] + 1.12, wkOutB[2]], 0.52, 0.18, concLight);
+          if (i % 3 === 0) {
+            props.addVerticalCylinder(wkOutA[0], wkOutA[1] + 1.1, wkOutA[2], 0.13, 0.08, 4.4, 6, [0.46, 0.50, 0.56]);
+            neon.addBox(wkOutA[0] - a.right[0]*sSide*0.25, wkOutA[1] + 5.55, wkOutA[2] - a.right[2]*sSide*0.25, 0.48, 0.14, 0.48, [1.0, 0.90, 0.68]);
+          }
+        }
+
+        // Solid upstream concrete wall anchored deeply into terrain/lakebed (zero floating edge!)
+        const upCrestA = [a.pos[0] + upX*(bw + 1.1), crestTop, a.pos[2] + upZ*(bw + 1.1)];
+        const upCrestB = [b.pos[0] + upBX*(bw + 1.1), crestTopB, b.pos[2] + upBZ*(bw + 1.1)];
+        const upBotY = damWaterY - 8.5;
+        const upBotA = [a.pos[0] + upX*(bw + 2.4), upBotY, a.pos[2] + upZ*(bw + 2.4)];
+        const upBotB = [b.pos[0] + upBX*(bw + 2.4), upBotY, b.pos[2] + upBZ*(bw + 2.4)];
+        walls.addQuad(upCrestA, upBotA, upBotB, upCrestB, [upX, 0.14, upZ], concDark);
+
+        // Downstream sloped gravity dam face + mid-gallery ledge + tapered mountain abutments
+        const dnCrestA = [a.pos[0] + dnX*(bw + 1.1), crestTop, a.pos[2] + dnZ*(bw + 1.1)];
+        const dnCrestB = [b.pos[0] + dnBX*(bw + 1.1), crestTopB, b.pos[2] + dnBZ*(bw + 1.1)];
+        const dnDeepY = damTailY - 4.5;
+        const dnDrop = Math.max(14.0, crestTop - dnDeepY);
+        const dnFlare = dnDrop * 0.46;
+        const dnBotA = [a.pos[0] + dnX*(bw + 1.1 + dnFlare), dnDeepY, a.pos[2] + dnZ*(bw + 1.1 + dnFlare)];
+        const dnBotB = [b.pos[0] + dnBX*(bw + 1.1 + dnFlare), dnDeepY, b.pos[2] + dnBZ*(bw + 1.1 + dnFlare)];
+
+        // End-cap abutment wing walls at damD0 and damD1 so there are NEVER exposed hollow corners
+        if (i === damD0) {
+          props.addQuad(upCrestA, dnCrestA, dnBotA, upBotA, [-a.fwd[0], 0, -a.fwd[2]], concDark);
+        }
+        if (i === damD1) {
+          props.addQuad(dnCrestB, upCrestB, upBotB, dnBotB, a.fwd, concDark);
+        }
+
+        const isSpillway = Math.abs(i - damMid) <= Math.max(1, Math.floor((damD1 - damD0) * 0.20));
+        if (isSpillway) {
+          // Recessed spillway bay with steel Tainter gate, concrete piers, & stepped water chute
+          const gateDrop = 2.6;
+          const gateA = [dnCrestA[0] + dnX*0.6, crestTop - gateDrop, dnCrestA[2] + dnZ*0.6];
+          const gateB = [dnCrestB[0] + dnBX*0.6, crestTopB - gateDrop, dnCrestB[2] + dnBZ*0.6];
+          props.addQuad(dnCrestA, dnCrestB, gateB, gateA, [dnX, 0.2, dnZ], [0.22, 0.25, 0.30]);
+          walls.addQuad(gateA, gateB, dnBotB, dnBotA, [dnX * 0.85, 0.52, dnZ * 0.85], [0.24, 0.56, 0.80]);
+          props.addBeam(
+            [dnCrestA[0] + dnX*0.15, crestTop - 0.5, dnCrestA[2] + dnZ*0.15],
+            [dnBotA[0] + dnX*0.2, damTailY + 0.5, dnBotA[2] + dnZ*0.2],
+            1.15, 1.5, concCol
+          );
+          neon.addQuad(
+            [dnBotA[0] - dnX*2.8, damTailY + 0.55, dnBotA[2] - dnZ*2.8],
+            [dnBotB[0] - dnBX*2.8, damTailY + 0.55, dnBotB[2] - dnBZ*2.8],
+            [dnBotB[0] + dnBX*6.5, damTailY + 0.45, dnBotB[2] + dnBZ*6.5],
+            [dnBotA[0] + dnX*6.5, damTailY + 0.45, dnBotA[2] + dnZ*6.5],
+            [0, 1, 0], [0.80, 0.94, 1.0]
+          );
+        } else {
+          walls.addQuad(dnCrestA, dnCrestB, dnBotB, dnBotA, [dnX * 0.85, 0.52, dnZ * 0.85], concCol);
+          // Horizontal concrete inspection gallery ledge halfway down the dam face
+          const midYA = (crestTop + dnDeepY) * 0.5, midYB = (crestTopB + dnDeepY) * 0.5;
+          props.addBeam(
+            [a.pos[0] + dnX*(bw + 1.1 + dnFlare*0.48), midYA, a.pos[2] + dnZ*(bw + 1.1 + dnFlare*0.48)],
+            [b.pos[0] + dnBX*(bw + 1.1 + dnFlare*0.48), midYB, b.pos[2] + dnBZ*(bw + 1.1 + dnFlare*0.48)],
+            1.2, 0.85, concLight
+          );
+          if (i % 2 === 0) {
+            props.addBeam(
+              [dnCrestA[0] + dnX*0.15, crestTop - 0.8, dnCrestA[2] + dnZ*0.15],
+              [dnBotA[0] + dnX*0.35, dnDeepY + 1.0, dnBotA[2] + dnZ*0.35],
+              1.1, 1.5, concDark
+            );
+          }
+        }
+
+        // Upstream Intake Towers in the reservoir
+        if (i === damD0 + 3 || i === damD1 - 3) {
+          const twX = a.pos[0] + upX * (bw + 9.5), twZ = a.pos[2] + upZ * (bw + 9.5);
+          if (isClearOfOtherTrack(twX, twZ, w + 5.0, i, 10)) {
+            props.addVerticalCylinder(twX, damWaterY - 6.0, twZ, 2.3, 1.9, 11.2, 10, concCol, true);
+            props.addVerticalCylinder(twX, damWaterY + 5.2, twZ, 2.6, 2.6, 1.2, 10, concDark, true);
+            props.addBeam([a.pos[0] + upX*(bw + 1.0), crestTop + 0.2, a.pos[2] + upZ*(bw + 1.0)], [twX, damWaterY + 4.4, twZ], 1.4, 0.4, concLight);
+          }
+        }
+
+        // Natural Enclosed Reservoir Lake (tapered at ends so water tucks seamlessly into the mountain banks!)
+        const damSpan = Math.max(1, damD1 - damD0);
+        const damFrac = (i - damD0) / damSpan;
+        const lakeTaper = Math.sin(damFrac * Math.PI);
+        if (lakeTaper > 0.08) {
+          const lakeDist = 30.0 + lakeTaper * 85.0;
+          const upNearA = [a.pos[0] + upX * (bw + 0.6), damWaterY, a.pos[2] + upZ * (bw + 0.6)];
+          const upNearB = [b.pos[0] + upBX * (bw + 0.6), damWaterY, b.pos[2] + upBZ * (bw + 0.6)];
+          const upFarA = [a.pos[0] + upX * (bw + lakeDist), damWaterY, a.pos[2] + upZ * (bw + lakeDist)];
+          const upFarB = [b.pos[0] + upBX * (bw + lakeDist), damWaterY, b.pos[2] + upBZ * (bw + lakeDist)];
+          if (isClearOfOtherTrack(upFarA[0], upFarA[2], w + 10.0, i, 12)) {
+            ground.addQuad(upNearA, upFarA, upFarB, upNearB, [0, 1, 0], [0.05, 0.24, 0.42]);
+          }
+          const rivDist = 20.0 + lakeTaper * 55.0;
+          const dnNearA = [dnBotA[0] - dnX * 2.5, damTailY + 0.4, dnBotA[2] - dnZ * 2.5];
+          const dnNearB = [dnBotB[0] - dnBX * 2.5, damTailY + 0.4, dnBotB[2] - dnBZ * 2.5];
+          const dnFarA = [dnBotA[0] + dnX * rivDist, damTailY + 0.4, dnBotA[2] + dnZ * rivDist];
+          const dnFarB = [dnBotB[0] + dnBX * rivDist, damTailY + 0.4, dnBotB[2] + dnBZ * rivDist];
+          if (isClearOfOtherTrack(dnFarA[0], dnFarA[2], w + 10.0, i, 12)) {
+            ground.addQuad(dnNearA, dnNearB, dnFarB, dnFarA, [0, 1, 0], [0.06, 0.26, 0.44]);
+          }
+        }
+      }
+
       // 3D Elevated Overpass Box-Girder Deck + True Vertical Concrete Bridge Piers & Crosshead Cap Beams
-      if (a.pos[1] > 2.2 && !inTunnel && !inMall) {
+      if (a.pos[1] > 2.2 && !inTunnel && !inMall && !inDam) {
         const bw = w + 2.65;
         const gw = w * 0.72;
         const deckCol = [0.34, 0.37, 0.44];
@@ -4249,7 +4486,7 @@
       }
 
       // Biome-Specific Two-Tier Streetscape & Scenery (near + mid-distance, seated on 3D terrain & clear of track)
-      if (i % 3 === 1) {
+      if (i % 3 === 1 && !inDam) {
         const tierCount = (i % 6 === 1) ? 2 : 1;
         for (let tier = 0; tier < tierCount; tier++) {
           const side = (tRng() < 0.5) ? 1 : -1;
@@ -4258,29 +4495,45 @@
           const pz = a.pos[2] + a.right[2] * side * distOut;
           if (isClearOfTrack(px, pz, w + 9.5)) {
             const py = a.pos[1];
-            const pGroundY = sampleTerrainY(px, pz);
+            const pGroundY = sampleRenderedGroundY(px, pz);
+            if (!isSceneryClear(px, pz, 11.0)) continue;
+            const canTurbine = tier === 1 && (track.def.biome === 'mountain' || track.def.biome === 'coast' || track.def.biome === 'ocean') && pGroundY > groundY + 6.0 && tRng() < 0.16 && isSceneryClear(px, pz, 28.0);
             if (track.def.biome === 'city' || track.def.biome === 'expressway') {
               const bw = 7.5 + tRng() * 6.5;
               const bh = Math.max(22, (py - pGroundY) + 14 + tRng() * 44);
-              props.addBox(px, pGroundY + 3.5, pz, bw + 2.4, 7.0, bw + 2.4, [0.14, 0.17, 0.22]);
+              props.addBox(px, pGroundY + 2.5, pz, bw + 2.4, 9.0, bw + 2.4, [0.14, 0.17, 0.22]);
               buildings.addBuildingBox(px, pGroundY + bh * 0.5, pz, bw, bh, bw, [0.85, 0.90, 0.98]);
               props.addBox(px, pGroundY + bh + 1.1, pz, bw * 0.65, 2.2, bw * 0.65, [0.16, 0.20, 0.26]);
               props.addBox(px, pGroundY + bh + 4.0, pz, 0.28, 4.5, 0.28, [0.35, 0.38, 0.44]);
               neon.addBox(px, pGroundY + bh + 2.6, pz, bw * 0.28, 0.55, bw * 0.28, tRng() < 0.5 ? [0.0, 0.85, 1.0] : [0.95, 0.25, 0.55]);
+              placedScenery.push([px, pz]);
             } else if (track.def.biome === 'canyon') {
               const rh = Math.max(10, (py - pGroundY) + 6 + tRng() * 26);
               const r0 = [], r1 = [], r2 = [];
               for (let s = 0; s <= 7; s++) {
                 const ang = (s / 7) * Math.PI * 2;
-                r0.push([px + Math.cos(ang)*8.0, pGroundY - 0.8, pz + Math.sin(ang)*7.5]);
+                r0.push([px + Math.cos(ang)*8.0, pGroundY - 2.2, pz + Math.sin(ang)*7.5]);
                 r1.push([px + Math.cos(ang)*5.4, pGroundY + rh*0.65, pz + Math.sin(ang)*5.0]);
                 r2.push([px + Math.cos(ang)*2.9, pGroundY + rh, pz + Math.sin(ang)*2.7]);
               }
               props.addSmoothLoft([r0, r1, r2], false, (r) => r === 2 ? [0.76, 0.42, 0.26] : [0.62, 0.30, 0.18]);
+              placedScenery.push([px, pz]);
+            } else if (canTurbine) {
+              // Dedicated cleared ridge pad for Wind Turbine (never overlaps a tree, sunk 2.2m into slope)
+              const baseSink = 2.2;
+              const hubY = pGroundY + 18.0;
+              props.addBox(px, pGroundY - 0.6, pz, 3.2, 2.8, 3.2, [0.46, 0.49, 0.54]);
+              props.addVerticalCylinder(px, pGroundY - baseSink, pz, 0.82, 0.42, 18.0 + baseSink, 8, [0.88, 0.90, 0.94]);
+              for (let bIdx = 0; bIdx < 3; bIdx++) {
+                const ba = (bIdx / 3) * Math.PI * 2 + tRng();
+                props.addBeam([px, hubY, pz], [px + Math.cos(ba)*7.5, hubY + Math.sin(ba)*7.5, pz + 0.3], 0.45, 0.16, [0.94, 0.95, 0.98]);
+              }
+              placedScenery.push([px, pz]);
             } else if (track.def.biome === 'snow') {
               const th = (py > 8 ? 7.2 : 4.8) + tRng() * 2.8;
-              addOrganicTree(px, pGroundY - 0.3, pz, th, 3.2 + tRng() * 0.9, [0.15, 0.32, 0.26], false);
+              addOrganicTree(px, pGroundY - 1.2, pz, th + 1.2, 3.2 + tRng() * 0.9, [0.15, 0.32, 0.26], false);
               foliage.addVerticalCylinder(px, pGroundY + th + 3.5, pz, 1.5, 0.3, 1.6, 7, [0.92, 0.95, 1.0]);
+              placedScenery.push([px, pz]);
             } else {
               if (track.def.water && pGroundY <= groundY + 0.15) {
                 props.addVerticalCylinder(px, groundY, pz, 5.6, 4.6, 0.9, 9, gCol, true);
@@ -4288,16 +4541,8 @@
               const th = (py > 8 ? 7.0 : 4.8) + tRng() * 2.6;
               const isPalm = (track.def.biome === 'coast' || track.def.biome === 'ocean') && (tRng() < 0.55);
               const fCol = track.def.theme === 'day' ? [0.16, 0.46, 0.20] : [0.20, 0.34, 0.15];
-              addOrganicTree(px, pGroundY - 0.2, pz, th, 3.4 + tRng() * 0.9, fCol, isPalm);
-            }
-            // Occasional Wind Turbine on high scenic ridges in mountain/coast/ocean biomes
-            if (tier === 1 && (track.def.biome === 'mountain' || track.def.biome === 'coast' || track.def.biome === 'ocean') && pGroundY > groundY + 6.0 && tRng() < 0.16) {
-              const hubY = pGroundY + 18.0;
-              props.addVerticalCylinder(px, pGroundY, pz, 0.75, 0.42, 18.0, 8, [0.88, 0.90, 0.94]);
-              for (let bIdx = 0; bIdx < 3; bIdx++) {
-                const ba = (bIdx / 3) * Math.PI * 2 + tRng();
-                props.addBeam([px, hubY, pz], [px + Math.cos(ba)*7.5, hubY + Math.sin(ba)*7.5, pz + 0.3], 0.45, 0.16, [0.94, 0.95, 0.98]);
-              }
+              addOrganicTree(px, pGroundY - 1.2, pz, th + 1.2, 3.4 + tRng() * 0.9, fCol, isPalm);
+              placedScenery.push([px, pz]);
             }
           }
         }
@@ -4571,6 +4816,7 @@
       aiSlipErr: 0,
       aiErrTimer: 1.5 + Math.random() * 4.0,
       aiStuckTimer: 0,
+      aiReverseTimer: 0,
       paintRGB, rimRGB, wingStage, chassisType,
       turnSignal: 0,
       hazardLights: false,
@@ -4868,21 +5114,20 @@
       handbrake = !!(keys['Space'] || touchInput.drift || gamepadState.drift);
       wantNitro = !!(keys['ShiftLeft'] || keys['ShiftRight'] || keys['KeyN'] || touchInput.nitro || gamepadState.nitro);
     } else if (!car.stalled) {
-      // Pro & Legend Racing AI: physics-based braking distance + cornering apex + anti-pileup recovery
-      if (raceTime > 4.0 && car.speed < 3.2) {
+      // Pro & Legend Racing AI: smart directional reverse recovery (never reverses INTO a wall!)
+      const aiFwdX = Math.sin(car.yaw), aiFwdZ = Math.cos(car.yaw);
+      const aiCurLat = (car.pos[0] - node.pos[0]) * node.right[0] + (car.pos[2] - node.pos[2]) * node.right[2];
+      const aiLatFwd = aiFwdX * node.right[0] + aiFwdZ * node.right[2];
+      const aiNearWall = Math.abs(aiCurLat) > halfW - 2.4;
+      const aiNoseIntoWall = aiNearWall && (Math.sign(aiCurLat) * aiLatFwd > 0.15);
+
+      if (raceTime > 3.5 && car.speed < 3.8 && (aiNoseIntoWall || !aiNearWall)) {
         car.aiStuckTimer += dt;
-        if (car.aiStuckTimer > 1.8) {
+        if (car.aiStuckTimer > 0.55 && car.aiReverseTimer <= 0) {
+          car.aiReverseTimer = 0.95;
           car.aiStuckTimer = 0;
-          car.pos[0] = node.pos[0];
-          car.pos[1] = node.pos[1] + 0.1;
-          car.pos[2] = node.pos[2];
-          car.yaw = Math.atan2(node.fwd[0], node.fwd[2]);
-          car.vel[0] = node.fwd[0] * 16;
-          car.vel[2] = node.fwd[2] * 16;
-          car.speed = 16;
-          car.angularVel = 0;
         }
-      } else {
+      } else if (car.aiReverseTimer <= 0) {
         car.aiStuckTimer = 0;
       }
 
@@ -4980,6 +5225,26 @@
       const aiNitroChance = state.selectedDiff === 'legend' ? 0.85 : (state.selectedDiff === 'pro' ? 0.45 : 0.10);
       if (brake < 0.05 && (maxCurv < 0.16 || drafting) && car.speed < minSafeV - 3 && car.nitro > 12 && (behindPlayer || drafting || Math.random() < aiNitroChance)) {
         wantNitro = true;
+      }
+      if (car.aiReverseTimer > 0) {
+        car.aiReverseTimer -= dt;
+        // Stop reversing immediately if tail is near the wall & nose now points toward open track!
+        if (aiNearWall && Math.sign(aiCurLat) * aiLatFwd <= 0.05) {
+          car.aiReverseTimer = 0;
+        } else {
+          throttle = 0;
+          brake = 1.0;
+          wantNitro = false;
+          handbrake = false;
+          const curVFwd = car.vel[0] * aiFwdX + car.vel[2] * aiFwdZ;
+          const revNode = nodes[(car.trackIdx + 3) % n];
+          const revYaw = Math.atan2(revNode.pos[0] - car.pos[0], revNode.pos[2] - car.pos[2]);
+          let revDiff = revYaw - car.yaw;
+          while (revDiff > Math.PI) revDiff -= Math.PI * 2;
+          while (revDiff < -Math.PI) revDiff += Math.PI * 2;
+          // Only invert steering once actually moving backward (curVFwd < 0)
+          steerIn = (curVFwd < -0.2 ? -1 : 1) * Math.sign(revDiff || 1);
+        }
       }
     }
 
@@ -5343,12 +5608,11 @@
       car.vel[0] *= diff.wallPenalty;
       car.vel[2] *= diff.wallPenalty;
 
-      // Gently align yaw toward track direction on hard scrape
-      const trackYaw = Math.atan2(node.fwd[0], node.fwd[2]);
-      let dyaw = trackYaw - car.yaw;
-      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-      car.yaw += dyaw * 0.15;
+      // Realistic bumper-corner deflection only (no magic auto-straightening!)
+      const wallFwdDot = Math.sin(car.yaw) * node.fwd[0] + Math.cos(car.yaw) * node.fwd[2];
+      if (Math.abs(vOut) > 3.0) {
+        car.angularVel += -sign * wallFwdDot * Math.min(1.4, Math.abs(vOut) * 0.045);
+      }
 
       const wallImpactSpd = Math.abs(vOut) + car.speed * 0.18;
       if (wallImpactSpd > 8.5) {
@@ -6502,7 +6766,9 @@
 
     const kmh = Math.round(player.speed * 3.6);
     if (_hudCache.kmh !== kmh) { _hudCache.kmh = kmh; document.getElementById('hudSpeed').textContent = kmh; }
-    if (_hudCache.gear !== player.gear) { _hudCache.gear = player.gear; document.getElementById('hudGear').textContent = player.gear; }
+    const pFwdVel = player.vel[0] * Math.sin(player.yaw) + player.vel[2] * Math.cos(player.yaw);
+    const gearDisp = pFwdVel < -0.6 ? 'R' : player.gear;
+    if (_hudCache.gear !== gearDisp) { _hudCache.gear = gearDisp; document.getElementById('hudGear').textContent = gearDisp; }
     const rpmVal = Math.round(1000 + player.rpm * 7500);
     const rpmPct = Math.round(player.rpm * 100);
     if (_hudCache.rpmVal !== rpmVal) { _hudCache.rpmVal = rpmVal; document.getElementById('hudRpmText').textContent = rpmVal; }
