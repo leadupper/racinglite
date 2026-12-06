@@ -4424,7 +4424,7 @@
 
   const keys = {};
   const touchInput = { left: false, right: false, gas: false, brake: false, drift: false, nitro: false };
-  const gyro = { enabled: false, active: false, rawGamma: 0, zeroOffset: 0, steerVal: 0 };
+  const gyro = { enabled: false, active: false, rawGamma: 0, zeroOffset: 0, steerVal: 0, smoothDeg: 0, lastOrient: null };
 
   // =========================================================================
   // GAMEPAD / CONTROLLER SUPPORT (Xbox, DualSense/DS4, Bluetooth Controllers)
@@ -5521,7 +5521,10 @@
     const targetPitch = -Math.atan2(yFront - yRear, axSpan * 2.0);
     tc.pitch += (targetPitch - tc.pitch) * Math.min(1, dt * 14);
     const nrX = Math.cos(tc.yaw), nrZ = -Math.sin(tc.yaw);
-    const targetRoll = (nrX * curNode.right[0] + nrZ * curNode.right[2]) * bankAngle;
+    const latSpan = tc.vType === 'bus' ? 1.15 : (tc.vType === 'truck' ? 1.10 : 0.88);
+    const hLeft  = sampleRoadHeight(tc.pos[0] - nrX * latSpan, tc.pos[2] - nrZ * latSpan, tc.trackIdx, halfW, true);
+    const hRight = sampleRoadHeight(tc.pos[0] + nrX * latSpan, tc.pos[2] + nrZ * latSpan, tc.trackIdx, halfW, true);
+    const targetRoll = Math.atan2(hRight - hLeft, latSpan * 2.0);
     tc.roll += (targetRoll - tc.roll) * Math.min(1, dt * 14);
     tc.wheelSpin += tc.speed * dt * 2.4;
     if (Math.abs(curLat) > halfW - 0.8) {
@@ -5628,7 +5631,11 @@
     pc.pos[1] = Math.max(yCenter, (yFront + yRear) * 0.5) + 0.03;
     const targetPitch = -Math.atan2(yFront - yRear, 2.70);
     pc.pitch += (targetPitch - pc.pitch) * Math.min(1, dt * 14);
-    const targetRoll = -pc.steerAngle * Math.min(1, pc.speed / 45) * 0.06 + bankAngle;
+    const nrX = Math.cos(pc.yaw), nrZ = -Math.sin(pc.yaw);
+    const hLeft  = sampleRoadHeight(pc.pos[0] - nrX * 0.90, pc.pos[2] - nrZ * 0.90, pc.trackIdx, halfW, true);
+    const hRight = sampleRoadHeight(pc.pos[0] + nrX * 0.90, pc.pos[2] + nrZ * 0.90, pc.trackIdx, halfW, true);
+    const roadRoll = Math.atan2(hRight - hLeft, 1.80);
+    const targetRoll = -pc.steerAngle * Math.min(1, pc.speed / 45) * 0.06 + roadRoll;
     pc.roll += (targetRoll - pc.roll) * Math.min(1, dt * 14);
     pc.wheelSpin += pc.speed * dt * 2.6;
     if (Math.abs(curLat) > halfW - 0.6) {
@@ -6796,17 +6803,67 @@
   // =========================================================================
   // 12. GYROSCOPE & TOUCH CONTROLS
   // =========================================================================
+  function getScreenAngle() {
+    if (screen.orientation && typeof screen.orientation.angle === 'number') {
+      return ((screen.orientation.angle % 360) + 360) % 360;
+    }
+    if (typeof window.orientation === 'number') {
+      return ((window.orientation % 360) + 360) % 360;
+    }
+    return window.innerWidth > window.innerHeight ? 90 : 0;
+  }
+
   function handleOrientation(e) {
     if (e.gamma === null && e.beta === null) return;
-    const isLandscape = window.innerWidth > window.innerHeight;
-    const raw = isLandscape ? (e.beta || 0) : (e.gamma || 0);
-    gyro.rawGamma = raw;
-    if (!gyro.active) { gyro.zeroOffset = raw; gyro.active = true; }
-    let delta = raw - gyro.zeroOffset;
-    if (Math.abs(delta) < state.gyroDead) delta = 0;
-    else delta -= Math.sign(delta) * state.gyroDead;
+    const DEG2RAD = Math.PI / 180;
+    const b = (e.beta || 0) * DEG2RAD;
+    const g = (e.gamma || 0) * DEG2RAD;
 
-    gyro.steerVal = Math.max(-1, Math.min(1, -(delta / 28) * state.gyroSens));
+    // W3C Z-X'-Y'' rotation matrix 3rd row (World-Up components of device +X, +Y, +Z axes; immune to gimbal lock & compass drift)
+    const zx = -Math.cos(b) * Math.sin(g);
+    const zy = Math.sin(b);
+    const zz = Math.cos(b) * Math.cos(g);
+
+    const scrAng = getScreenAngle();
+    if (gyro.lastOrient !== scrAng) {
+      gyro.lastOrient = scrAng;
+      gyro.active = false;
+    }
+
+    // World-Up component of screen-right axis: positive when tilted LEFT, negative when tilted RIGHT
+    let rightUp = 0, perpUp = 0;
+    if (scrAng === 90) {
+      rightUp = -zy;
+      perpUp = Math.hypot(zx, zz);
+    } else if (scrAng === 270) {
+      rightUp = zy;
+      perpUp = Math.hypot(zx, zz);
+    } else if (scrAng === 180) {
+      rightUp = -zx;
+      perpUp = Math.hypot(zy, zz);
+    } else {
+      rightUp = zx;
+      perpUp = Math.hypot(zy, zz);
+    }
+
+    const rawDeg = Math.atan2(rightUp, Math.max(0.05, perpUp)) * (180 / Math.PI);
+    gyro.rawGamma = rawDeg;
+    if (!gyro.active) {
+      gyro.zeroOffset = rawDeg;
+      gyro.smoothDeg = 0;
+      gyro.active = true;
+    }
+
+    let delta = rawDeg - gyro.zeroOffset;
+    while (delta > 180) delta -= 360;
+    while (delta < -180) delta += 360;
+
+    gyro.smoothDeg += (delta - gyro.smoothDeg) * 0.42;
+    let eff = gyro.smoothDeg;
+    if (Math.abs(eff) < state.gyroDead) eff = 0;
+    else eff -= Math.sign(eff) * state.gyroDead;
+
+    gyro.steerVal = Math.max(-1, Math.min(1, (eff / 26) * state.gyroSens));
 
     const pct = 50 - gyro.steerVal * 46;
     const mDot = document.getElementById('menuGyroDot');
@@ -6814,7 +6871,7 @@
     const hDeg = document.getElementById('hudGyroDeg');
     if (mDot) mDot.style.left = `${pct}%`;
     if (hDot) hDot.style.left = `${pct}%`;
-    if (hDeg) hDeg.textContent = `${Math.round(delta)}°`;
+    if (hDeg) hDeg.textContent = `${Math.round(gyro.smoothDeg)}°`;
   }
 
   function enableGyro() {
@@ -6843,6 +6900,8 @@
 
   function calibrateGyro() {
     gyro.zeroOffset = gyro.rawGamma;
+    gyro.smoothDeg = 0;
+    gyro.steerVal = 0;
     toast('已重設陀螺儀水平中心點');
   }
 
